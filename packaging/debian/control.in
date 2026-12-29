@@ -1,0 +1,13 @@
+Package: fprint-extra
+Version: @VERSION@-1
+Architecture: amd64
+Maintainer: @MAINTAINER@
+Depends: fprintd, libpam-fprintd, libglib2.0-0 | libglib2.0-0t64, libgusb2, libgudev-1.0-0, libpixman-1-0, libssl3 | libssl3t64
+Section: admin
+Priority: optional
+Homepage: @HOMEPAGE@
+Description: Extra fprintd drivers (Kensington VeriMark) and fingerprint login setup
+ Patched libfprint (realtek driver) for the Kensington VeriMark IT 2.0 USB-C
+ (047d:8227) and VeriMark Desktop 2.0 (047d:8228) fingerprint readers, loaded
+ only by fprintd. Enables fingerprint for sudo, polkit and the SDDM/LightDM
+ login screen, and keeps the reader working across suspend.

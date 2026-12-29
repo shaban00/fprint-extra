@@ -1,0 +1,15 @@
+post_install() {
+    . /usr/share/fprint-extra/hooks.sh; kf_postinstall
+}
+post_upgrade() {
+    post_install
+}
+pre_remove() {
+    . /usr/share/fprint-extra/hooks.sh; kf_preremove
+}
+post_remove() {
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        timeout 10 systemctl stop fprintd.service 2>/dev/null || systemctl kill -s KILL fprintd.service 2>/dev/null || true
+    fi
+}

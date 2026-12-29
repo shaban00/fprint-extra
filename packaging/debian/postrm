@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+case "$1" in
+  remove|purge)
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        timeout 10 systemctl stop fprintd.service 2>/dev/null || systemctl kill -s KILL fprintd.service 2>/dev/null || true
+    fi
+    [ "$1" = purge ] && rm -rf /var/lib/fprint-extra
+    ;;
+esac
+exit 0

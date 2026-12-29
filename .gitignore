@@ -1,0 +1,5 @@
+dist/
+libfprint/builddir/
+*.pkg.tar.zst
+*.deb
+*.rpm

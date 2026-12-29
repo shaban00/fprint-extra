@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+#
+# fprint-extra - extra fprintd drivers; configures fingerprint login for the Kensington
+# VeriMark readers (USB 047d:8227, 047d:8228) on Linux.
+#
+#   fprint-extra status     show what is installed and configured
+#   sudo fprint-extra enable    fingerprint for sudo, polkit, login screen
+#   sudo fprint-extra disable   undo `enable` (password only again)
+#
+# The driver library, the fprintd drop-in and the sleep hook are installed by
+# the package; this tool only manages PAM (where fingerprint login is used).
+
+set -euo pipefail
+
+VERSION="@VERSION@"
+NAME="fprint-extra"
+LIB_DIR="/opt/fprint-extra/lib"
+DROPIN="/usr/lib/systemd/system/fprintd.service.d/fprint-extra.conf"
+SLEEP_HOOK="/usr/lib/systemd/system-sleep/fprint-extra"
+STATE_DIR="${KF_STATE_DIR:-/var/lib/fprint-extra}"   # KF_* overrides: tests only
+STATE="$STATE_DIR/state"
+USER_DISABLED="$STATE_DIR/disabled-by-user"
+PAM_ETC="${KF_PAM_ETC:-/etc/pam.d}"
+read -r -a PAM_VENDOR_DIRS <<<"${KF_PAM_VENDOR:-/usr/lib/pam.d /usr/etc/pam.d}"
+
+FP_LINE='auth       sufficient   pam_fprintd.so'
+UNIX_LINE='auth       [success=1 default=ignore]  pam_unix.so try_first_pass nullok'
+
+SUPPORTED_IDS=(047d:8227 047d:8228)
+
+if [[ -t 1 ]]; then B=$'\033[1m'; G=$'\033[32m'; Y=$'\033[33m'; R=$'\033[31m'; N=$'\033[0m'
+else B=; G=; Y=; R=; N=; fi
+info() { printf '%s==>%s %s\n' "$B" "$N" "$*"; }
+ok()   { printf '  %s✓%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '  %s!%s %s\n' "$Y" "$N" "$*"; }
+die()  { printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+QUIET=0
+say()  { [[ $QUIET -eq 1 ]] || "$@"; }
+
+need_root() { [[ $EUID -eq 0 ]] || die "run this with sudo: sudo $NAME $*"; }
+
+state_has() { [[ -f "$STATE" ]] && grep -qxF "$1" "$STATE"; }
+state_add() { mkdir -p "$STATE_DIR"; state_has "$1" || echo "$1" >> "$STATE"; }
+
+BACKUP_DIR=""
+backup() {
+    [[ -e "$1" ]] || return 0
+    if [[ -z "$BACKUP_DIR" ]]; then
+        BACKUP_DIR="$STATE_DIR/backups/$(date +%Y%m%d-%H%M%S)"
+        mkdir -p "$BACKUP_DIR"; chmod 700 "$STATE_DIR/backups"
+    fi
+    mkdir -p "$BACKUP_DIR$(dirname "$1")"
+    cp -a "$1" "$BACKUP_DIR$1"
+}
+
+reader_line() {
+    local id d v p
+    for id in "${SUPPORTED_IDS[@]}"; do
+        if command -v lsusb >/dev/null 2>&1; then
+            lsusb -d "$id" 2>/dev/null && return 0
+        else
+            for d in /sys/bus/usb/devices/*; do
+                [[ -r "$d/idVendor" ]] || continue
+                v="$(cat "$d/idVendor")"; p="$(cat "$d/idProduct")"
+                [[ "$v:$p" == "$id" ]] && { echo "ID $id ($(cat "$d/product" 2>/dev/null || echo Kensington))"; return 0; }
+            done
+        fi
+    done
+    return 1
+}
+
+pam_module_present() {
+    local d
+    for d in /usr/lib/security /usr/lib64/security /lib/security /lib64/security \
+             /usr/lib/*-linux-gnu/security /lib/*-linux-gnu/security; do
+        [[ -f "$d/pam_fprintd.so" ]] && return 0
+    done
+    return 1
+}
+
+pam_file_for() {
+    local svc="$1" d
+    [[ -f "$PAM_ETC/$svc" ]] && { echo "$PAM_ETC/$svc"; return; }
+    for d in "${PAM_VENDOR_DIRS[@]}"; do
+        [[ -f "$d/$svc" ]] && { echo "$d/$svc"; return; }
+    done
+}
+
+display_managers() {
+    local svc
+    for svc in sddm lightdm; do
+        [[ -n "$(pam_file_for "$svc")" ]] && echo "$svc"
+    done
+    return 0
+}
+
+# Make sure /etc/pam.d/<svc> exists (copy the vendor file if needed), so we
+# never edit package-owned files under /usr. Echoes the /etc path.
+ensure_etc_copy() {
+    local svc="$1" src
+    if [[ ! -f "$PAM_ETC/$svc" ]]; then
+        src="$(pam_file_for "$svc")"
+        [[ -n "$src" ]] || return 1
+        cp -a "$src" "$PAM_ETC/$svc"
+        state_add "created:$PAM_ETC/$svc"
+    fi
+    echo "$PAM_ETC/$svc"
+}
+
+# Insert the given lines directly before the line that pulls in the shared
+# password stack ("auth include system-auth", "auth substack password-auth",
+# "@include common-auth", ...), so checks placed before it by the
+# distribution (pam_nologin, root checks, faillock, ...) still run first.
+# Falls back to the first auth line if there is no such include.
+pam_insert() {
+    local file="$1"; shift
+    local ins tmp target
+    ins="$(printf '%s\n' "$@")"; ins="${ins%$'\n'}"
+    target="$(awk '
+        /^[[:space:]]*-?auth[[:space:]]+(include|substack)[[:space:]]/ ||
+        /^[[:space:]]*@include[[:space:]]+common-auth/ { print NR; exit }' "$file")"
+    if [[ -z "$target" ]]; then
+        target="$(awk '/^[[:space:]]*-?auth[[:space:]]/ { print NR; exit }' "$file")"
+    fi
+    [[ -n "$target" ]] || return 1
+    tmp="$(mktemp)"
+    awk -v ins="$ins" -v t="$target" 'NR == t { print ins } { print }' "$file" > "$tmp"
+    cat "$tmp" > "$file"; rm -f "$tmp"
+}
+
+pam_remove_exact() {
+    local file="$1"; shift
+    local pat tmp
+    [[ -f "$file" ]] || return 0
+    pat="$(mktemp)"; tmp="$(mktemp)"
+    printf '%s\n' "$@" > "$pat"
+    grep -vxF -f "$pat" "$file" > "$tmp" || true
+    cat "$tmp" > "$file"; rm -f "$tmp" "$pat"
+}
+
+has_fp() { [[ -f "$1" ]] && grep -Eq '^[^#]*pam_fprintd\.so' "$1"; }
+
+# Shared stacks: take pam_fprintd out using the distro's own tool where one
+# manages the file, otherwise edit directly. Each action is recorded so that
+# `disable` can put the distribution default back.
+clean_shared_stacks() {
+    # Debian / Ubuntu / Mint / Pop!_OS
+    if command -v pam-auth-update >/dev/null 2>&1 && has_fp "$PAM_ETC/common-auth" \
+       && [[ -f /usr/share/pam-configs/fprintd ]]; then
+        pam-auth-update --package --disable fprintd
+        state_add "pam-auth-update:fprintd"
+        say ok "common-auth: fingerprint profile disabled (pam-auth-update)"
+    fi
+    # Fedora / Nobara (authselect)
+    if command -v authselect >/dev/null 2>&1 && authselect current >/dev/null 2>&1 \
+       && grep -q 'with-fingerprint' <<<"$(authselect current 2>/dev/null)"; then
+        authselect disable-feature with-fingerprint >/dev/null
+        state_add "authselect:with-fingerprint"
+        say ok "system-auth: authselect feature with-fingerprint disabled"
+    fi
+    # openSUSE (pam-config)
+    if command -v pam-config >/dev/null 2>&1 \
+       && { has_fp "$PAM_ETC/common-auth" || has_fp "$PAM_ETC/common-auth-pc"; }; then
+        pam-config --delete --fprintd || true
+        state_add "pam-config:fprintd"
+        say ok "common-auth: fingerprint removed (pam-config)"
+    fi
+    # Anything left (Arch/Manjaro system-auth, hand edits): remove directly,
+    # but only plain "auth sufficient pam_fprintd.so" lines.
+    local f tmp
+    local plain='^[[:space:]]*-?auth[[:space:]]+sufficient[[:space:]]+pam_fprintd\.so([[:space:]].*)?$'
+    for f in system-auth common-auth password-auth system-login system-local-login; do
+        f="$PAM_ETC/$f"
+        [[ -f "$f" && ! -L "$f" ]] || continue
+        has_fp "$f" || continue
+        if grep -Eq "$plain" "$f"; then
+            backup "$f"
+            tmp="$(mktemp)"
+            grep -Ev "$plain" "$f" > "$tmp" || true
+            cat "$tmp" > "$f"; rm -f "$tmp"
+            say ok "$f: removed pam_fprintd (prevents lock-screen conflicts)"
+        fi
+        has_fp "$f" && say warn "$f still references pam_fprintd with jump rules; left unchanged. If the lock screen jams, remove that line by hand."
+    done
+    return 0
+}
+
+restore_shared_stacks() {
+    if state_has "pam-auth-update:fprintd" && command -v pam-auth-update >/dev/null 2>&1; then
+        pam-auth-update --package --enable fprintd || true
+        say ok "common-auth: fingerprint profile re-enabled (distribution default)"
+    fi
+    if state_has "authselect:with-fingerprint" && command -v authselect >/dev/null 2>&1; then
+        authselect enable-feature with-fingerprint >/dev/null || true
+        say ok "system-auth: authselect with-fingerprint re-enabled (distribution default)"
+    fi
+    if state_has "pam-config:fprintd" && command -v pam-config >/dev/null 2>&1; then
+        pam-config --add --fprintd || true
+        say ok "common-auth: fingerprint re-added (pam-config, distribution default)"
+    fi
+}
+
+restart_fprintd() {
+    [[ -d /run/systemd/system ]] || return 0
+    systemctl daemon-reload || true
+    timeout 10 systemctl stop fprintd.service 2>/dev/null \
+        || systemctl kill -s KILL fprintd.service 2>/dev/null || true
+    systemctl reset-failed fprintd.service 2>/dev/null || true
+}
+
+
+cmd_enable() {
+    need_root enable
+    pam_module_present || die "pam_fprintd.so not found. Install your distribution's fprintd PAM package
+       (Arch: fprintd | Debian/Ubuntu: libpam-fprintd | Fedora/openSUSE: fprintd-pam)"
+    rm -f "$USER_DISABLED"
+
+    say info "Removing fingerprint from shared PAM stacks"
+    clean_shared_stacks
+
+    say info "Enabling fingerprint per service"
+    local svc f
+    for svc in sudo polkit-1; do
+        if [[ -z "$(pam_file_for "$svc")" ]]; then say warn "$svc: no PAM file, skipped"; continue; fi
+        f="$(ensure_etc_copy "$svc")"
+        if has_fp "$f"; then say ok "$svc: already enabled"; continue; fi
+        backup "$f"
+        pam_insert "$f" "$FP_LINE" || { say warn "$svc: no auth section found, skipped"; continue; }
+        state_add "pam:$f"
+        say ok "$svc: finger first, password as fallback"
+    done
+    for svc in $(display_managers); do
+        f="$(ensure_etc_copy "$svc")"
+        if has_fp "$f"; then say ok "$svc login screen: already enabled"; continue; fi
+        backup "$f"
+        pam_insert "$f" "$UNIX_LINE" "$FP_LINE" || { say warn "$svc: no auth section found, skipped"; continue; }
+        state_add "pam:$f"
+        say ok "$svc login screen: type password, or leave it empty + Enter for fingerprint"
+    done
+    [[ -n "$(pam_file_for gdm-fingerprint)" ]] && say ok "GDM: uses its own gdm-fingerprint service (nothing to change)"
+    if [[ -n "$(pam_file_for kde-fingerprint)" ]]; then
+        say ok "KDE lock screen: uses its own kde-fingerprint service"
+    fi
+
+    restart_fprintd
+    [[ -n "$BACKUP_DIR" ]] && say echo "    backups: $BACKUP_DIR"
+    return 0
+}
+
+cmd_disable() {
+    need_root disable
+    say info "Removing fingerprint login"
+    local f files=()
+    if [[ -f "$STATE" ]]; then
+        while IFS= read -r line; do
+            [[ "$line" == pam:* ]] && files+=("${line#pam:}")
+        done < "$STATE"
+    fi
+
+    for f in sudo polkit-1 sddm lightdm; do files+=("$PAM_ETC/$f"); done
+    for f in $(printf '%s\n' "${files[@]}" | sort -u); do
+        [[ -f "$f" ]] && grep -qxF -e "$FP_LINE" -e "$UNIX_LINE" "$f" || continue
+        backup "$f"
+        pam_remove_exact "$f" "$FP_LINE" "$UNIX_LINE"
+        say ok "$f: fingerprint removed"
+    done
+    if [[ -f "$STATE" ]]; then
+        while IFS= read -r line; do
+            if [[ "$line" == created:* ]]; then
+                f="${line#created:}"
+                [[ -f "$f" ]] && rm -f "$f" && say ok "$f: removed local copy (vendor file applies again)"
+            fi
+        done < "$STATE"
+        restore_shared_stacks
+        rm -f "$STATE"
+    fi
+    restart_fprintd
+    [[ -n "$BACKUP_DIR" ]] && say echo "    backups: $BACKUP_DIR"
+    return 0
+}
+
+cmd_status() {
+    local f svc u
+    info "$NAME $VERSION"
+    info "Reader"
+    if f="$(reader_line)"; then ok "$f"; else warn "no supported Kensington reader plugged in (047d:8227 / 047d:8228)"; fi
+    info "Driver"
+    [[ -f "$LIB_DIR/libfprint-2.so.2.0.0" ]] && ok "library: $LIB_DIR" || warn "library missing: $LIB_DIR"
+    [[ -f "$DROPIN" ]] && ok "fprintd uses it: $DROPIN" || warn "fprintd drop-in missing"
+    [[ -x "$SLEEP_HOOK" ]] && ok "sleep hook: $SLEEP_HOOK" || warn "sleep hook missing"
+    pam_module_present && ok "pam_fprintd.so present" || warn "pam_fprintd.so missing (install the fprintd PAM package)"
+    info "Fingerprint login"
+    for svc in sudo polkit-1 $(display_managers); do
+        f="$(pam_file_for "$svc")"
+        if [[ -n "$f" ]] && has_fp "$f"; then ok "$svc"; else warn "$svc: off"; fi
+    done
+    [[ -n "$(pam_file_for kde-fingerprint)" ]] && ok "KDE lock screen (kde-fingerprint)"
+    [[ -n "$(pam_file_for gdm-fingerprint)" ]] && ok "GNOME/GDM (gdm-fingerprint)"
+    for f in system-auth common-auth password-auth system-login; do
+        has_fp "$PAM_ETC/$f" && warn "$PAM_ETC/$f contains pam_fprintd: can jam the lock screen. Fix: sudo $NAME enable"
+    done
+    [[ -f "$USER_DISABLED" ]] && warn "disabled by you (sudo $NAME enable to turn back on)"
+    info "fprintd"
+    u="${SUDO_USER:-${USER:-$(id -un)}}"
+    if command -v fprintd-list >/dev/null 2>&1; then
+        fprintd-list "$u" 2>&1 | sed 's/^/    /' || true
+    else
+        warn "fprintd is not installed"
+    fi
+}
+
+cmd_postinstall() {
+    QUIET=0
+    restart_fprintd
+    if [[ -f "$USER_DISABLED" ]]; then
+        echo "fprint-extra: fingerprint login stays disabled (you turned it off)."
+    elif pam_module_present; then
+        cmd_enable || echo "fprint-extra: 'enable' failed; run: sudo fprint-extra enable"
+    else
+        echo "fprint-extra: install your distribution's fprintd PAM package, then run:"
+        echo "    sudo fprint-extra enable"
+    fi
+    echo
+    echo "Enroll a finger: System Settings -> Users -> Fingerprint, or: fprintd-enroll \$USER"
+    echo "Status: fprint-extra status"
+}
+
+cmd_preremove() {
+    QUIET=1
+    cmd_disable || true
+    rm -rf "$STATE_DIR/state" "$USER_DISABLED"
+}
+
+usage() {
+    cat <<EOF
+$NAME $VERSION - fingerprint login for Kensington VeriMark readers (047d:8227, 047d:8228)
+
+Usage:
+  $NAME status          show reader, driver and login configuration
+  sudo $NAME enable     fingerprint for sudo, polkit prompts and the login screen
+  sudo $NAME disable    password-only login again (driver stays installed)
+  $NAME --version
+
+Enroll fingers in your desktop's user settings, or with: fprintd-enroll \$USER
+EOF
+}
+
+case "${1:-}" in
+    enable)       cmd_enable ;;
+    disable)      need_root disable; cmd_disable; mkdir -p "$STATE_DIR"; touch "$USER_DISABLED" ;;
+    status|"")    cmd_status ;;
+    _postinstall) need_root; cmd_postinstall ;;
+    _preremove)   need_root; cmd_preremove ;;
+    -V|--version) echo "$VERSION" ;;
+    -h|--help|help) usage ;;
+    *) usage; exit 1 ;;
+esac

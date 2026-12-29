@@ -1,0 +1,15 @@
+# Packages a prebuilt staging tree: STAGE=/path VERSION=x.y.z makepkg
+pkgname=fprint-extra
+pkgver=${VERSION:-0}
+pkgrel=1
+pkgdesc="Extra fprintd drivers (Kensington VeriMark 047d:8227, 047d:8228) and fingerprint login setup"
+arch=('x86_64')
+url="${HOMEPAGE:-}"
+license=('LGPL-2.1-or-later')
+depends=('fprintd' 'glib2' 'libgusb' 'libgudev' 'pixman' 'openssl')
+install=fprint-extra.install
+options=('!strip' '!debug')
+
+package() {
+    cp -a "$STAGE"/. "$pkgdir"/
+}

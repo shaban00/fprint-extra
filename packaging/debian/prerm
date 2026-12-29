@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+. /usr/share/fprint-extra/hooks.sh
+case "$1" in remove|purge|deconfigure) kf_preremove ;; esac
+exit 0

@@ -1,0 +1,16 @@
+#!/bin/sh
+
+case "$1" in
+  pre)
+    logger -t fprint-extra "stopping fprintd before sleep"
+    timeout 5 systemctl stop fprintd.service || systemctl kill -s KILL fprintd.service
+    ;;
+  post)
+    sleep 3
+    logger -t fprint-extra "restarting fprintd after wake"
+    systemctl kill -s KILL fprintd.service 2>/dev/null
+    systemctl reset-failed fprintd.service 2>/dev/null
+    systemctl restart fprintd.service
+    ;;
+esac
+exit 0
