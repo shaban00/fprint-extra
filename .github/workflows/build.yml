@@ -30,7 +30,7 @@ jobs:
             arch)     pacman -Syu --noconfirm --needed git ;;
             debian)   apt-get update && apt-get install -y --no-install-recommends git ca-certificates ;;
             fedora)   dnf install -y git tar ;;
-            opensuse) zypper --non-interactive install git tar gzip ;;
+            opensuse) zypper --non-interactive install --force-resolution git tar gzip ;;
           esac
 
       - uses: actions/checkout@v4

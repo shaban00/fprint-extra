@@ -25,16 +25,16 @@ PKGCONFIG_DEPS="pkgconfig(glib-2.0) pkgconfig(gio-unix-2.0) pkgconfig(gusb) pkgc
 install_deps() {
     case "$TARGET" in
         arch)
-            pacman -Syu --noconfirm --needed base-devel meson git glib2 libgusb libgudev openssl pixman ;;
+            pacman -Syu --noconfirm --needed base-devel meson git glib2 glib2-devel libgusb libgudev openssl pixman ;;
         debian)
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
-            apt-get install -y --no-install-recommends meson ninja-build pkg-config gcc libc6-dev \
+            apt-get install -y --no-install-recommends meson ninja-build pkg-config gcc g++ libc6-dev \
                 libglib2.0-dev libgusb-dev libgudev-1.0-dev libssl-dev libpixman-1-dev dpkg-dev git ;;
         fedora)
-            dnf install -y meson ninja-build gcc rpm-build git $PKGCONFIG_DEPS ;;
+            dnf install -y meson ninja-build gcc gcc-c++ rpm-build git $PKGCONFIG_DEPS ;;
         opensuse)
-            zypper --non-interactive install meson ninja gcc rpm-build git $PKGCONFIG_DEPS ;;
+            zypper --non-interactive install --force-resolution meson ninja gcc gcc-c++ rpm-build git $PKGCONFIG_DEPS ;;
         *) echo "unknown target $TARGET" >&2; exit 1 ;;
     esac
 }
