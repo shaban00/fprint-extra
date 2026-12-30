@@ -25,39 +25,62 @@ Your password keeps working everywhere.
 
 ## Install
 
-Download the package for your distribution from the [latest release](https://github.com/shaban00/fprint-extra/releases/latest).
+Copy and paste the command for your distribution. It downloads the latest release and installs it.
 
 **Arch / Manjaro / EndeavourOS / CachyOS**
 
-    sudo pacman -U fprint-extra-*-x86_64.pkg.tar.zst
+```bash
+curl -fLo /tmp/fprint-extra.pkg.tar.zst https://github.com/shaban00/fprint-extra/releases/latest/download/fprint-extra-x86_64.pkg.tar.zst && sudo pacman -U /tmp/fprint-extra.pkg.tar.zst
+```
 
 **Debian 12+ / Ubuntu 22.04+ / Linux Mint / Pop!_OS**
 
-    sudo apt install ./fprint-extra_*_amd64.deb
+```bash
+curl -fLo /tmp/fprint-extra.deb https://github.com/shaban00/fprint-extra/releases/latest/download/fprint-extra-amd64.deb && sudo apt install /tmp/fprint-extra.deb
+```
 
 **Fedora / Nobara**
 
-    sudo dnf install ./fprint-extra-*.fedora.x86_64.rpm
+```bash
+sudo dnf install https://github.com/shaban00/fprint-extra/releases/latest/download/fprint-extra-fedora-x86_64.rpm
+```
 
 **openSUSE Tumbleweed**
 
-    sudo zypper install --allow-unsigned-rpm ./fprint-extra-*.opensuse.x86_64.rpm
+```bash
+sudo zypper install --allow-unsigned-rpm https://github.com/shaban00/fprint-extra/releases/latest/download/fprint-extra-opensuse-x86_64.rpm
+```
 
 The package pulls in `fprintd` and its PAM module, installs the driver, and turns on fingerprint login. Then enroll a finger in your desktop's user settings, or:
 
-    fprintd-enroll -f right-thumb $USER
+```bash
+fprintd-enroll -f right-thumb $USER
+```
 
 Shift the finger slightly on every press: the sensor is small and better coverage means fewer failed reads. Check everything with:
 
-    fprint-extra status
+```bash
+fprint-extra status
+```
+
+To update, run the install command again.
+
+## Uninstall
+
+| Distribution | Command |
+|---|---|
+| Arch / Manjaro | `sudo pacman -R fprint-extra` |
+| Debian / Ubuntu | `sudo apt remove fprint-extra` |
+| Fedora | `sudo dnf remove fprint-extra` |
+| openSUSE | `sudo zypper remove fprint-extra` |
+
+Removing the package undoes all login changes and restores your distribution's defaults.
 
 ## Commands
 
     fprint-extra status          # reader, driver and login configuration
     sudo fprint-extra disable    # password-only login, driver stays installed
     sudo fprint-extra enable     # turn fingerprint login back on
-
-Removing the package also undoes all login changes and restores your distribution's defaults.
 
 ## How it works
 

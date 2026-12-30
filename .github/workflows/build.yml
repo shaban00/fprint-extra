@@ -65,9 +65,14 @@ jobs:
           pattern: pkg-*
           merge-multiple: true
 
-      - name: Checksums
+      - name: Rename packages and write checksums
         run: |
-          (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+          cd dist
+          mv fprint-extra-*-x86_64.pkg.tar.zst fprint-extra-x86_64.pkg.tar.zst
+          mv fprint-extra_*_amd64.deb fprint-extra-amd64.deb
+          mv fprint-extra-*.fedora.x86_64.rpm fprint-extra-fedora-x86_64.rpm
+          mv fprint-extra-*.opensuse.x86_64.rpm fprint-extra-opensuse-x86_64.rpm
+          sha256sum * > SHA256SUMS && cat SHA256SUMS
 
       - uses: softprops/action-gh-release@v3
         with:
