@@ -34,7 +34,7 @@ install_deps() {
         fedora)
             dnf install -y meson ninja-build gcc gcc-c++ rpm-build git $PKGCONFIG_DEPS ;;
         opensuse)
-            zypper --non-interactive install --force-resolution meson ninja gcc gcc-c++ rpm-build git $PKGCONFIG_DEPS ;;
+            zypper --non-interactive install --force-resolution meson ninja gcc gcc-c++ rpm-build git libopenssl-devel ${PKGCONFIG_DEPS/pkgconfig(openssl) /} ;;
         *) echo "unknown target $TARGET" >&2; exit 1 ;;
     esac
 }
