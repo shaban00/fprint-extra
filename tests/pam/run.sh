@@ -336,6 +336,17 @@ if [[ -f /usr/lib/pam.d/polkit-1 && ! -f /run/pristine/polkit-1 ]]; then
 fi
 rm -f /var/lib/fprint-extra/disabled-by-user
 
+# Only the 3 newest backup folders are kept; anything else there is left alone.
+B=/var/lib/fprint-extra/backups
+mkdir -p "$B"/20200101-000001 "$B"/20200101-000002 "$B"/20200101-000003 "$B"/20200101-000004 "$B/my-notes"
+"$NEW" enable >/dev/null; "$NEW" disable >/dev/null
+mapfile -t kept < <(find "$B" -mindepth 1 -maxdepth 1 -type d -name '2*' -printf '%f\n' | sort)
+check "only 3 backup folders kept" test "${#kept[@]}" -eq 3
+check "the oldest backups were the ones removed" test ! -e "$B/20200101-000002"
+check "the newest backup (just made) is kept" test "${kept[2]}" \> 20200101-000004
+check "other folders in backups/ are left alone" test -d "$B/my-notes"
+rm -rf "$B/my-notes" /var/lib/fprint-extra/disabled-by-user
+
 # State entries outside the managed PAM files are ignored, never deleted.
 echo '# keep me' > /etc/fprint-extra-victim
 "$NEW" enable >/dev/null
