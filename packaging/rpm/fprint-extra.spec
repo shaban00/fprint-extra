@@ -16,8 +16,9 @@ AutoProv:       no
 %description
 Patched libfprint (realtek driver) for the Kensington VeriMark IT 2.0 USB-C
 (047d:8227) and VeriMark Desktop 2.0 (047d:8228) fingerprint readers, loaded
-only by fprintd. Enables fingerprint for sudo, polkit and the SDDM/LightDM
-login screen, and keeps the reader working across suspend.
+only by fprintd, and keeps the reader working across suspend.
+`sudo fprint-extra enable` turns on fingerprint login for sudo, polkit and
+the SDDM/LightDM login screen (off by default).
 
 %install
 cp -a %{stage}/. %{buildroot}/

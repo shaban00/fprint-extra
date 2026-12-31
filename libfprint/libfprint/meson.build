@@ -139,19 +139,6 @@ driver_sources = {
     'focaltech_moc' : files('drivers/focaltech_moc/focaltech_moc.c'),
     'mafpmoc' : files('drivers/mafpmoc/mafpmoc.c'),
     'secugen' : files('drivers/secugen.c'),
-    'validity_0088' : files(
-        'drivers/validity-0088/validity.c',
-        'drivers/validity-0088/validity-capture-builder.c',
-        'drivers/validity-0088/validity-commands.c',
-        'drivers/validity-0088/validity-crypto.c',
-        'drivers/validity-0088/validity-handshake.c',
-        'drivers/validity-0088/validity-init-data.c',
-        'drivers/validity-0088/validity-init-clean-slate.c',
-        'drivers/validity-0088/validity-enroll-data.c',
-        'drivers/validity-0088/validity-pairing.c',
-        'drivers/validity-0088/validity-pretls-pair.c',
-        'drivers/validity-0088/validity-pubkeys.c',
-    ),
 }
 
 helper_sources = {

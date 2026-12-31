@@ -78,8 +78,7 @@ static const FpIdEntry allowlist_id_table[] = {
   { .vid = 0x05c8, .pid = 0x03c0 },
   { .vid = 0x06cb, .pid = 0x0051 },
   { .vid = 0x06cb, .pid = 0x0081 },
-  /* 06cb:0088 removed from unsupported list: implemented by driver
-   * validity-0088 (Kensington VeriMark / VeriMark Desktop 2.0). */
+  { .vid = 0x06cb, .pid = 0x0088 },
   { .vid = 0x06cb, .pid = 0x008a },
   { .vid = 0x06cb, .pid = 0x009a },
   { .vid = 0x06cb, .pid = 0x009b },
