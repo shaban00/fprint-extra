@@ -27,14 +27,23 @@
 G_DEFINE_TYPE (FpiDeviceRealtek, fpi_device_realtek, FP_TYPE_DEVICE)
 
 /* The device-bound 49-byte commit blob (identical for all enrollments;
- * decoded from the Windows enrollment capture). */
+ * decoded from the Windows enrollment capture). The commit sends exactly
+ * these 49 bytes (dlen=49).
+ *
+ * The transcription this came from listed a 50th byte (0x4a after the
+ * final 0xad). A 49-element array never stored it, so it was never sent,
+ * and enrollment works on 047d:8227/8228 with these 49 bytes. The
+ * verimark-kit notes (docs/FINDINGS.md, Addendum 9) are no tie-breaker:
+ * they say dlen=49 but their hex listing has 51 bytes. Don't append 0x4a
+ * without a new capture of the Windows driver. */
 static const guint8 verimark_commit_blob[49] = {
   0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x15, 0x00, 0x00, 0x00,
   0xf0, 0xf1, 0xe8, 0xe1, 0x5c, 0x30, 0xc9, 0xd5, 0x0d, 0xe5, 0x43, 0xaf,
   0xeb, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfb, 0x44,
   0x99, 0x98, 0xfc, 0xbc, 0x3c, 0xe7, 0xad, 0x4b, 0xbc, 0xfc, 0xe7, 0x3c,
-  0xad, 0x4a
+  0xad
 };
+G_STATIC_ASSERT (sizeof (verimark_commit_blob) == 49);
 static const FpIdEntry id_table[] = {
   { .vid = 0x0bda,  .pid = 0x5813,  },
   { .vid = 0x0bda,  .pid = 0x5816,  },
@@ -165,8 +174,8 @@ fp_finish_capture_cb (FpiDeviceRealtek *self,
   if (g_cancellable_is_cancelled (cancellable))
     {
       fpi_ssm_mark_failed (self->task_ssm,
-                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
-                                                     "Action is cancelled!"));
+                           g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                                "Action is cancelled"));
       return;
     }
 
@@ -603,7 +612,7 @@ fp_clear_storage_cb (FpiDeviceRealtek *self,
 
 
 static gint
-parse_status (guint8 *buffer, gint status_type)
+parse_status (const guint8 *buffer, gsize len, gint status_type)
 {
   switch (status_type)
     {
@@ -612,6 +621,9 @@ parse_status (guint8 *buffer, gint status_type)
       break;
 
     case FP_RTK_MSG_DEFAULT:
+      /* A status reply carries at least its status byte. */
+      if (len < 1)
+        return 1;
       return buffer[0];
       break;
 
@@ -649,6 +661,16 @@ fp_cmd_receive_cb (FpiUsbTransfer *transfer,
   /* skip zero length package */
   if (transfer->actual_length == 0)
     {
+      /* Re-reading after a zero-length packet must not outlive a cancel:
+       * a sensor that keeps sending them would otherwise keep the action
+       * (and fprintd's claim on the device) alive forever. */
+      if (g_cancellable_is_cancelled (fpi_device_get_cancellable (device)))
+        {
+          fpi_ssm_mark_failed (transfer->ssm,
+                               g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                                    "Action is cancelled"));
+          return;
+        }
       fpi_ssm_jump_to_state (transfer->ssm, ssm_state);
       return;
     }
@@ -675,7 +697,7 @@ fp_cmd_receive_cb (FpiUsbTransfer *transfer,
     }
 
   /* get status */
-  status_flag = parse_status (transfer->buffer, self->message_type);
+  status_flag = parse_status (transfer->buffer, (gsize) MAX (transfer->actual_length, 0), self->message_type);
   if (status_flag != 0)
     {
       fpi_ssm_mark_failed (transfer->ssm,
@@ -748,7 +770,8 @@ fp_cmd_run_state (FpiSsm *ssm, FpDevice *dev)
 
           fpi_usb_transfer_submit (transfer,
                                    self->cmd_cancellable ? 0 : DATA_TIMEOUT,
-                                   self->cmd_cancellable ? fpi_device_get_cancellable (dev) : NULL,
+                                   (self->cmd_cancellable || self->cmd_interruptible) ?
+                                   fpi_device_get_cancellable (dev) : NULL,
                                    fp_cmd_receive_cb,
                                    fpi_ssm_get_data (ssm));
         }
@@ -760,7 +783,7 @@ fp_cmd_run_state (FpiSsm *ssm, FpDevice *dev)
       fpi_usb_transfer_fill_bulk (transfer, EP_IN, EP_IN_MAX_BUF_SIZE);
       fpi_usb_transfer_submit (transfer,
                                STATUS_TIMEOUT,
-                               NULL,
+                               self->cmd_interruptible ? fpi_device_get_cancellable (dev) : NULL,
                                fp_cmd_receive_cb,
                                fpi_ssm_get_data (ssm));
       break;
@@ -892,6 +915,8 @@ rtk_sensor_bulk_cmd (FpiDeviceRealtek *self,
   self->message_type = message_type;
   self->trans_data_len = GET_TRANS_DATA_LEN (cmd[11], cmd[10]);
   self->cmd_cancellable = bwait_data_delay;
+  self->cmd_interruptible = (cmd == (guint8 *) &co_start_capture ||
+                             cmd == (guint8 *) &co_finish_capture);
 
   cmd_transfer = prepare_bulk_transfer (FP_DEVICE (self), cmd, FP_RTK_CMD_BULK_TOTAL_LEN, NULL);
   self->cmd_transfer = g_steal_pointer (&cmd_transfer);
@@ -1075,6 +1100,12 @@ commit_send_select_mode (FpiDeviceRealtek *self, guint8 mode)
       return;
     }
 
+  if (rsp->actual_length < 5)
+    {
+      fp_warn ("select_os(%u) short status reply (%zd bytes)", mode,
+               (gssize) rsp->actual_length);
+      return;
+    }
   fp_info ("select_os(%u) status: %02x %02x %02x %02x %02x", mode,
            rsp->buffer[0], rsp->buffer[1], rsp->buffer[2],
            rsp->buffer[3], rsp->buffer[4]);

@@ -156,6 +156,10 @@ struct _FpiDeviceRealtek
   gint            cmd_type;
   FpRtkMsgType    message_type;
   gboolean        cmd_cancellable;
+  /* The running command is a finger-wait poll (start/finish capture): its
+   * transfers take the action's cancellable, so a cancel lands at once
+   * instead of after the 15 s data / 8 s status timeouts. */
+  gboolean        cmd_interruptible;
   gint            enroll_stage;
   gint            max_enroll_stage;
   guchar         *read_data;
@@ -237,9 +241,9 @@ static struct rtk_cmd_bulk nor_enroll_commit = {
   .cmd = {0x85, 0x21},
 };
 
-static struct rtk_cmd_bulk co_update_template = {
-  .cmd = {0x05, 0x11},
-};
+/* No co_update_template (05 11): on the Kensington firmware it starts a
+ * flash operation, reboots the sensor and erases every stored fingerprint.
+ * Never send it (libfprint/VENDORED.md, "Do not re-introduce"). */
 
 static struct rtk_cmd_bulk co_delete_record = {
   .cmd = {0x05, 0x0F},

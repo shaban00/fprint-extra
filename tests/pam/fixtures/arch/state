@@ -1,0 +1,4 @@
+pam:/etc/pam.d/sudo
+created:/etc/pam.d/polkit-1
+pam:/etc/pam.d/polkit-1
+pam:/etc/pam.d/sddm

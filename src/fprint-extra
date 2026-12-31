@@ -5,6 +5,9 @@
 #
 #   fprint-extra status     show what is installed and configured
 #   sudo fprint-extra enable    fingerprint for sudo, polkit, login screen
+#   sudo fprint-extra enable --lockscreen-only
+#                               fingerprint only where the desktop has its own
+#                               service (KDE lock screen, GNOME/GDM)
 #   sudo fprint-extra disable   undo `enable` (password only again)
 #
 # The driver library, the fprintd drop-in and the sleep hook are installed by
@@ -17,14 +20,22 @@ NAME="fprint-extra"
 LIB_DIR="/opt/fprint-extra/lib"
 DROPIN="/usr/lib/systemd/system/fprintd.service.d/fprint-extra.conf"
 SLEEP_HOOK="/usr/lib/systemd/system-sleep/fprint-extra"
-STATE_DIR="${KF_STATE_DIR:-/var/lib/fprint-extra}"   # KF_* overrides: tests only
+STATE_DIR="/var/lib/fprint-extra"
 STATE="$STATE_DIR/state"
 USER_DISABLED="$STATE_DIR/disabled-by-user"
-PAM_ETC="${KF_PAM_ETC:-/etc/pam.d}"
-read -r -a PAM_VENDOR_DIRS <<<"${KF_PAM_VENDOR:-/usr/lib/pam.d /usr/etc/pam.d}"
+PAM_ETC="/etc/pam.d"
+PAM_VENDOR_DIRS=(/usr/lib/pam.d /usr/etc/pam.d)
+# The only PAM files enable writes; state entries naming anything else are ignored.
+MANAGED_SERVICES=(sudo polkit-1 sddm lightdm)
 
+# Lines `enable` adds go between these two markers, so `disable` removes
+# exactly what was added and nothing else.
+MARK_BEGIN='# fprint-extra: begin (added by "fprint-extra enable", removed by "fprint-extra disable")'
+MARK_END='# fprint-extra: end'
 FP_LINE='auth       sufficient   pam_fprintd.so'
-UNIX_LINE='auth       [success=1 default=ignore]  pam_unix.so try_first_pass nullok'
+# Unmarked lines inserted by version 1.0.0; `enable` replaces them, `disable` removes them.
+LEGACY_LINES=('auth       sufficient   pam_fprintd.so'
+              'auth       [success=1 default=ignore]  pam_unix.so try_first_pass nullok')
 
 SUPPORTED_IDS=(047d:8227 047d:8228)
 
@@ -41,6 +52,18 @@ need_root() { [[ $EUID -eq 0 ]] || die "run this with sudo: sudo $NAME $*"; }
 
 state_has() { [[ -f "$STATE" ]] && grep -qxF "$1" "$STATE"; }
 state_add() { mkdir -p "$STATE_DIR"; state_has "$1" || echo "$1" >> "$STATE"; }
+state_del() {
+    [[ -f "$STATE" ]] || return 0
+    local tmp; tmp="$(mktemp)"
+    grep -vxF "$1" "$STATE" > "$tmp" || true
+    cat "$tmp" > "$STATE"; rm -f "$tmp"
+}
+# "full" or "lockscreen-only"; empty if enable never ran.
+state_scope() {
+    if state_has scope:lockscreen-only; then echo lockscreen-only
+    elif state_has scope:full || { [[ -f "$STATE" ]] && grep -q '^pam:' "$STATE"; }; then echo full
+    fi
+}
 
 BACKUP_DIR=""
 backup() {
@@ -107,35 +130,181 @@ ensure_etc_copy() {
     echo "$PAM_ETC/$svc"
 }
 
-# Insert the given lines directly before the line that pulls in the shared
-# password stack ("auth include system-auth", "auth substack password-auth",
-# "@include common-auth", ...), so checks placed before it by the
-# distribution (pam_nologin, root checks, faillock, ...) still run first.
-# Falls back to the first auth line if there is no such include.
-pam_insert() {
-    local file="$1"; shift
-    local ins tmp target
-    ins="$(printf '%s\n' "$@")"; ins="${ins%$'\n'}"
-    target="$(awk '
-        /^[[:space:]]*-?auth[[:space:]]+(include|substack)[[:space:]]/ ||
-        /^[[:space:]]*@include[[:space:]]+common-auth/ { print NR; exit }' "$file")"
-    if [[ -z "$target" ]]; then
-        target="$(awk '/^[[:space:]]*-?auth[[:space:]]/ { print NR; exit }' "$file")"
-    fi
-    [[ -n "$target" ]] || return 1
-    tmp="$(mktemp)"
-    awk -v ins="$ins" -v t="$target" 'NR == t { print ins } { print }' "$file" > "$tmp"
-    cat "$tmp" > "$file"; rm -f "$tmp"
+# Parse PAM lines. Prints, tab separated: line number, kind ("include" for
+# include/substack/@include, "auth" for other auth lines), control, module, args.
+# Non-auth lines and comments are skipped.
+PAM_PARSE_AWK='
+{
+    line = $0
+    sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)
+    if (line == "" || substr(line, 1, 1) == "#") next
+    if (line ~ /^@include[[:space:]]/) {
+        sub(/^@include[[:space:]]+/, "", line); split(line, w, /[[:space:]]+/)
+        print NR "\tinclude\t@include\t" w[1] "\t"; next
+    }
+    match(line, /^[^[:space:]]+/); type = substr(line, 1, RLENGTH)
+    if (type != "auth" && type != "-auth") next
+    rest = substr(line, RLENGTH + 1); sub(/^[[:space:]]+/, "", rest)
+    if (substr(rest, 1, 1) == "[") {
+        i = index(rest, "]"); if (!i) next
+        control = substr(rest, 1, i); rest = substr(rest, i + 1)
+    } else {
+        match(rest, /^[^[:space:]]+/); control = substr(rest, 1, RLENGTH); rest = substr(rest, RLENGTH + 1)
+    }
+    sub(/^[[:space:]]+/, "", rest)
+    match(rest, /^[^[:space:]]+/); module = substr(rest, 1, RLENGTH)
+    args = substr(rest, RLENGTH + 1); sub(/^[[:space:]]+/, "", args)
+    kind = (control == "include" || control == "substack") ? "include" : "auth"
+    print NR "\t" kind "\t" control "\t" module "\t" args
+}'
+
+# Path of an included PAM file ("system-auth", or an absolute path).
+pam_resolve() {
+    if [[ "$1" == /* ]]; then echo "$1"; else pam_file_for "$1"; fi
 }
 
-pam_remove_exact() {
-    local file="$1"; shift
-    local pat tmp
-    [[ -f "$file" ]] || return 0
-    pat="$(mktemp)"; tmp="$(mktemp)"
-    printf '%s\n' "$@" > "$pat"
-    grep -vxF -f "$pat" "$file" > "$tmp" || true
-    cat "$tmp" > "$file"; rm -f "$tmp" "$pat"
+# Print "control<TAB>module<TAB>args" for every auth line of a PAM file, with
+# include/substack/@include expanded in place.
+pam_collect_auth() {
+    local file="$1" depth="${2:-0}" kind control module args
+    [[ $depth -le 8 && -n "$file" && -f "$file" ]] || return 0
+    while IFS=$'\t' read -r _ kind control module args; do
+        if [[ "$kind" == include ]]; then
+            pam_collect_auth "$(pam_resolve "$module")" $((depth + 1))
+        else
+            printf '%s\t%s\t%s\n' "$control" "$module" "$args"
+        fi
+    done < <(awk "$PAM_PARSE_AWK" "$file")
+}
+
+# Line number of the line that pulls in the shared password stack ("auth
+# include system-auth", "auth substack password-auth", "@include
+# common-auth", ...), or of the first auth line if there is none.
+pam_insert_target() {
+    local target
+    target="$(awk '
+        /^[[:space:]]*-?auth[[:space:]]+(include|substack)[[:space:]]/ ||
+        /^[[:space:]]*@include[[:space:]]+common-auth/ { print NR; exit }' "$1")"
+    [[ -n "$target" ]] || target="$(awk '/^[[:space:]]*-?auth[[:space:]]/ { print NR; exit }' "$1")"
+    [[ -n "$target" ]] || return 1
+    echo "$target"
+}
+
+# The checks the shared stack runs before it accepts anyone, as lines to put in
+# front of pam_fprintd: a fingerprint match ends the auth phase, so without
+# them a fingerprint would get past a faillock lockout, a nologin shell or
+# /etc/nologin. Same order as KDE's own kde-fingerprint service. Arguments are
+# copied from the shared stack (faillock dir=, silent, ...).
+# Sets GATES (lines) and FAILLOCK ("module args" of the preauth call, with
+# "preauth" taken out; empty if the stack doesn't use pam_faillock).
+pam_gates() {
+    local file="$1" target="$2" kind control module args src
+    GATES=(); FAILLOCK=""
+    IFS=$'\t' read -r _ kind control module args \
+        < <(sed -n "${target}p" "$file" | awk "$PAM_PARSE_AWK") || true
+    if [[ "${kind:-}" == include ]]; then src="$(pam_resolve "$module")"; else src="$file"; fi
+    local shells="" nologin="" faillock="" order=() w rest ws
+    while IFS=$'\t' read -r control module args; do
+        [[ "$control" == required || "$control" == requisite ]] || continue
+        case "${module##*/}" in
+            pam_shells.so)
+                [[ -z "$shells" ]] && { shells="auth       required     $module${args:+ $args}"; order+=(shells); } ;;
+            pam_nologin.so)
+                [[ -z "$nologin" ]] && { nologin="auth       requisite    $module${args:+ $args}"; order+=(nologin); } ;;
+            pam_faillock.so)
+                if [[ -z "$faillock" && " $args " == *" preauth "* ]]; then
+                    faillock="auth       requisite    $module $args"; order+=(faillock)
+                    rest=""; read -r -a ws <<<"$args"
+                    for w in "${ws[@]}"; do [[ "$w" == preauth ]] || rest+=" $w"; done
+                    FAILLOCK="$module$rest"
+                fi ;;
+        esac
+    done < <(pam_collect_auth "$src")
+    local g
+    for g in "${order[@]}"; do GATES+=("${!g}"); done
+}
+
+# Print FILE without anything fprint-extra added: the marked block, and the
+# unmarked lines of version 1.0.0. An unterminated block is left alone.
+pam_strip() {
+    MB="$MARK_BEGIN" ME="$MARK_END" L1="${LEGACY_LINES[0]}" L2="${LEGACY_LINES[1]}" awk '
+        $0 == ENVIRON["MB"] { if (inb) for (i = 1; i <= n; i++) print buf[i]
+                              inb = 1; n = 0; buf[++n] = $0; next }
+        inb { buf[++n] = $0; if ($0 == ENVIRON["ME"]) inb = 0; next }
+        $0 == ENVIRON["L1"] || $0 == ENVIRON["L2"] { next }
+        { print }
+        END { if (inb) for (i = 1; i <= n; i++) print buf[i] }' "$1"
+}
+
+pam_managed() {
+    [[ -f "$1" ]] && grep -qxF -e "$MARK_BEGIN" -e "${LEGACY_LINES[0]}" -e "${LEGACY_LINES[1]}" "$1"
+}
+
+# Byte comparison without cmp (diffutils is not installed everywhere).
+same_file() {
+    [[ -f "$1" && -f "$2" ]] && [[ "$(sha256sum < "$1")" == "$(sha256sum < "$2")" ]]
+}
+
+# awk always ends its output with a newline; drop it again when REF has none,
+# so that enable followed by disable gives back the file byte for byte.
+match_eol() {
+    local ref="$1" out="$2"
+    if [[ -s "$ref" && -n "$(tail -c1 "$ref")" && -s "$out" && -z "$(tail -c1 "$out")" ]]; then
+        truncate -s -1 "$out"
+    fi
+}
+
+# Replace FILE with the content of SRC atomically (a half-written PAM file can
+# lock everyone out), keeping owner, mode and SELinux label.
+pam_write() {
+    local file="$1" src="$2" tmp
+    tmp="$(mktemp "$file.fprint-extra.XXXXXX")"
+    cat "$src" > "$tmp"
+    match_eol "$file" "$tmp"
+    chown --reference="$file" "$tmp"
+    chmod --reference="$file" "$tmp"
+    mv -f "$tmp" "$file"
+    if command -v restorecon >/dev/null 2>&1; then restorecon "$file" 2>/dev/null || true; fi
+}
+
+# Write to OUT the enabled version of FILE: earlier fprint-extra lines taken
+# out, then one marked block (gates, [password check,] fingerprint) placed
+# directly before the include of the shared stack, so that checks the service
+# file itself runs first (pam_nologin, root checks, ...) still come first.
+# KIND is "dm" for login screens: a typed password is tried first, and an
+# empty or wrong one falls through to the fingerprint.
+# Returns 1 if there is no auth section, 2 if FILE has pam_fprintd lines that
+# fprint-extra did not add.
+pam_render() {
+    local file="$1" kind="$2" out="$3" stripped target lines=() fp=() ins
+    stripped="$(mktemp)"
+    pam_strip "$file" > "$stripped"
+    if has_fp "$stripped"; then rm -f "$stripped"; return 2; fi
+    target="$(pam_insert_target "$stripped")" || { rm -f "$stripped"; return 1; }
+    pam_gates "$stripped" "$target"
+    if [[ -n "$FAILLOCK" ]]; then
+        # pam_fprintd returns PAM_MAXTRIES only when every try was a
+        # non-matching finger; that counts as one failed login for faillock,
+        # like a wrong password. Timeouts, Ctrl+C, no enrolled prints and
+        # device errors don't count. A match resets the counter.
+        fp=('auth       [success=1 new_authtok_reqd=1 maxtries=ignore default=2]  pam_fprintd.so'
+            "auth       [default=1]  ${FAILLOCK/pam_faillock.so/pam_faillock.so authfail}"
+            "auth       sufficient   ${FAILLOCK/pam_faillock.so/pam_faillock.so authsucc}")
+    else
+        fp=("$FP_LINE")
+    fi
+    lines=("$MARK_BEGIN" "${GATES[@]}")
+    # Login screens: a typed password is tried first and, if right, skips the
+    # fingerprint lines; an empty or wrong one falls through to the finger.
+    # No nullok here: an empty password never skips the fingerprint (the
+    # distribution's own pam_unix after the block still decides for
+    # passwordless accounts).
+    [[ "$kind" == dm ]] && lines+=("auth       [success=${#fp[@]} default=ignore]  pam_unix.so try_first_pass")
+    lines+=("${fp[@]}" "$MARK_END")
+    ins="$(printf '%s\n' "${lines[@]}")"
+    INS="$ins" awk -v t="$target" 'NR == t { print ENVIRON["INS"] } { print }' "$stripped" > "$out"
+    rm -f "$stripped"
+    match_eol "$file" "$out"
 }
 
 has_fp() { [[ -f "$1" ]] && grep -Eq '^[^#]*pam_fprintd\.so' "$1"; }
@@ -177,7 +346,7 @@ clean_shared_stacks() {
             backup "$f"
             tmp="$(mktemp)"
             grep -Ev "$plain" "$f" > "$tmp" || true
-            cat "$tmp" > "$f"; rm -f "$tmp"
+            pam_write "$f" "$tmp"; rm -f "$tmp"
             say ok "$f: removed pam_fprintd (prevents lock-screen conflicts)"
         fi
         has_fp "$f" && say warn "$f still references pam_fprintd with jump rules; left unchanged. If the lock screen jams, remove that line by hand."
@@ -209,8 +378,40 @@ restart_fprintd() {
 }
 
 
+# enable_service SERVICE KIND LABEL DONE_MESSAGE
+enable_service() {
+    local svc="$1" kind="$2" label="$3" done_msg="$4" f new rc=0
+    if [[ -z "$(pam_file_for "$svc")" ]]; then say warn "$label: no PAM file, skipped"; return 0; fi
+    f="$(ensure_etc_copy "$svc")"
+    if [[ -L "$f" ]]; then say warn "$label: $f is a symlink, left unchanged"; return 0; fi
+    new="$(mktemp)"
+    pam_render "$f" "$kind" "$new" || rc=$?
+    case $rc in
+        0) ;;
+        2) rm -f "$new"; say warn "$label: $f has pam_fprintd lines not added by $NAME, left unchanged"; return 0 ;;
+        *) rm -f "$new"; say warn "$label: no auth section found, skipped"; return 0 ;;
+    esac
+    if same_file "$new" "$f"; then
+        say ok "$label: already enabled"
+    else
+        backup "$f"
+        pam_write "$f" "$new"
+        say ok "$label: $done_msg"
+    fi
+    rm -f "$new"
+    state_add "pam:$f"
+}
+
 cmd_enable() {
     need_root enable
+    local scope=full arg
+    for arg in "$@"; do
+        case "$arg" in
+            --lockscreen-only) scope=lockscreen-only ;;
+            --all) scope=full ;;
+            *) die "unknown option for enable: $arg" ;;
+        esac
+    done
     pam_module_present || die "pam_fprintd.so not found. Install your distribution's fprintd PAM package
        (Arch: fprintd | Debian/Ubuntu: libpam-fprintd | Fedora/openSUSE: fprintd-pam)"
     rm -f "$USER_DISABLED"
@@ -218,26 +419,28 @@ cmd_enable() {
     say info "Removing fingerprint from shared PAM stacks"
     clean_shared_stacks
 
-    say info "Enabling fingerprint per service"
     local svc f
-    for svc in sudo polkit-1; do
-        if [[ -z "$(pam_file_for "$svc")" ]]; then say warn "$svc: no PAM file, skipped"; continue; fi
-        f="$(ensure_etc_copy "$svc")"
-        if has_fp "$f"; then say ok "$svc: already enabled"; continue; fi
-        backup "$f"
-        pam_insert "$f" "$FP_LINE" || { say warn "$svc: no auth section found, skipped"; continue; }
-        state_add "pam:$f"
-        say ok "$svc: finger first, password as fallback"
-    done
-    for svc in $(display_managers); do
-        f="$(ensure_etc_copy "$svc")"
-        if has_fp "$f"; then say ok "$svc login screen: already enabled"; continue; fi
-        backup "$f"
-        pam_insert "$f" "$UNIX_LINE" "$FP_LINE" || { say warn "$svc: no auth section found, skipped"; continue; }
-        state_add "pam:$f"
-        say ok "$svc login screen: type password, or leave it empty + Enter for fingerprint"
-    done
-    [[ -n "$(pam_file_for gdm-fingerprint)" ]] && say ok "GDM: uses its own gdm-fingerprint service (nothing to change)"
+    if [[ "$scope" == full ]]; then
+        say info "Enabling fingerprint per service"
+        enable_service sudo plain "sudo" "finger first, password as fallback"
+        enable_service polkit-1 plain "polkit-1" "finger first, password as fallback"
+        for svc in $(display_managers); do
+            enable_service "$svc" dm "$svc login screen" "type password, or leave it empty + Enter for fingerprint"
+        done
+    else
+        say info "Lock screen only: password for sudo, polkit and the login screen"
+        for svc in "${MANAGED_SERVICES[@]}"; do
+            f="$PAM_ETC/$svc"
+            unmanage_file "$f"
+            if state_has "created:$f"; then remove_created_copy "$f"; [[ -f "$f" ]] || state_del "created:$f"; fi
+            state_del "pam:$f"
+        done
+        if [[ -z "$(pam_file_for kde-fingerprint)$(pam_file_for gdm-fingerprint)" ]]; then
+            say warn "no kde-fingerprint or gdm-fingerprint service found: nothing will use the fingerprint"
+        fi
+    fi
+    state_del scope:full; state_del scope:lockscreen-only; state_add "scope:$scope"
+    [[ -n "$(pam_file_for gdm-fingerprint)" ]] && say ok "GNOME/GDM: uses its own gdm-fingerprint service (login and lock screen; nothing to change)"
     if [[ -n "$(pam_file_for kde-fingerprint)" ]]; then
         say ok "KDE lock screen: uses its own kde-fingerprint service"
     fi
@@ -245,6 +448,48 @@ cmd_enable() {
     restart_fprintd
     [[ -n "$BACKUP_DIR" ]] && say echo "    backups: $BACKUP_DIR"
     return 0
+}
+
+# True for /etc/pam.d/<one of MANAGED_SERVICES>.
+is_managed_path() {
+    local svc
+    for svc in "${MANAGED_SERVICES[@]}"; do [[ "$1" == "$PAM_ETC/$svc" ]] && return 0; done
+    return 1
+}
+
+# Take the fprint-extra block (and 1.0.0 lines) out of one PAM file.
+unmanage_file() {
+    local f="$1" tmp
+    is_managed_path "$f" || { say warn "ignoring unexpected state entry: $f"; return 0; }
+    [[ -f "$f" && ! -L "$f" ]] && pam_managed "$f" || return 0
+    tmp="$(mktemp)"
+    pam_strip "$f" > "$tmp"
+    match_eol "$f" "$tmp"
+    if ! same_file "$tmp" "$f"; then
+        backup "$f"
+        pam_write "$f" "$tmp"
+        say ok "$f: fingerprint removed"
+    fi
+    rm -f "$tmp"
+    if grep -qxF "$MARK_BEGIN" "$f"; then
+        say warn "$f: fprint-extra block has no end marker, left unchanged"
+    fi
+    return 0
+}
+
+# Delete a copy `enable` made of a vendor PAM file, if it is still unchanged.
+remove_created_copy() {
+    local f="$1" vendor="" d
+    is_managed_path "$f" || { say warn "ignoring unexpected state entry: $f"; return 0; }
+    [[ -f "$f" && ! -L "$f" ]] || return 0
+    for d in "${PAM_VENDOR_DIRS[@]}"; do
+        [[ -f "$d/${f##*/}" ]] && { vendor="$d/${f##*/}"; break; }
+    done
+    if [[ -n "$vendor" ]] && same_file "$f" "$vendor"; then
+        rm -f "$f"; say ok "$f: removed local copy (vendor file applies again)"
+    else
+        say warn "$f: kept (it was changed after $NAME copied it)"
+    fi
 }
 
 cmd_disable() {
@@ -257,19 +502,13 @@ cmd_disable() {
         done < "$STATE"
     fi
 
-    for f in sudo polkit-1 sddm lightdm; do files+=("$PAM_ETC/$f"); done
-    for f in $(printf '%s\n' "${files[@]}" | sort -u); do
-        [[ -f "$f" ]] && grep -qxF -e "$FP_LINE" -e "$UNIX_LINE" "$f" || continue
-        backup "$f"
-        pam_remove_exact "$f" "$FP_LINE" "$UNIX_LINE"
-        say ok "$f: fingerprint removed"
-    done
+    for f in "${MANAGED_SERVICES[@]}"; do files+=("$PAM_ETC/$f"); done
+    local -a uniq
+    mapfile -t uniq < <(printf '%s\n' "${files[@]}" | sort -u)
+    for f in "${uniq[@]}"; do unmanage_file "$f"; done
     if [[ -f "$STATE" ]]; then
         while IFS= read -r line; do
-            if [[ "$line" == created:* ]]; then
-                f="${line#created:}"
-                [[ -f "$f" ]] && rm -f "$f" && say ok "$f: removed local copy (vendor file applies again)"
-            fi
+            [[ "$line" == created:* ]] && remove_created_copy "${line#created:}"
         done < "$STATE"
         restore_shared_stacks
         rm -f "$STATE"
@@ -290,9 +529,16 @@ cmd_status() {
     [[ -x "$SLEEP_HOOK" ]] && ok "sleep hook: $SLEEP_HOOK" || warn "sleep hook missing"
     pam_module_present && ok "pam_fprintd.so present" || warn "pam_fprintd.so missing (install the fprintd PAM package)"
     info "Fingerprint login"
+    case "$(state_scope)" in
+        lockscreen-only) ok "scope: lock screen only (sudo, polkit, login screen: password)" ;;
+        full) ok "scope: sudo, polkit, login screen and lock screen" ;;
+    esac
     for svc in sudo polkit-1 $(display_managers); do
         f="$(pam_file_for "$svc")"
-        if [[ -n "$f" ]] && has_fp "$f"; then ok "$svc"; else warn "$svc: off"; fi
+        if [[ -n "$f" ]] && grep -qxF "$MARK_BEGIN" "$f"; then ok "$svc"
+        elif [[ -n "$f" ]] && pam_managed "$f"; then warn "$svc: on, old setup without lockout checks. Fix: sudo $NAME enable"
+        elif [[ -n "$f" ]] && has_fp "$f"; then ok "$svc (not managed by $NAME)"
+        else warn "$svc: off"; fi
     done
     [[ -n "$(pam_file_for kde-fingerprint)" ]] && ok "KDE lock screen (kde-fingerprint)"
     [[ -n "$(pam_file_for gdm-fingerprint)" ]] && ok "GNOME/GDM (gdm-fingerprint)"
@@ -309,16 +555,30 @@ cmd_status() {
     fi
 }
 
+# Package install/upgrade. Fingerprint login is opt-in: a fresh install only
+# installs the driver. If it was enabled before (any version), the PAM setup
+# is refreshed in the scope that was chosen, which also upgrades 1.0.0 lines.
 cmd_postinstall() {
     QUIET=0
     restart_fprintd
+    local scope; scope="$(state_scope)"
     if [[ -f "$USER_DISABLED" ]]; then
         echo "fprint-extra: fingerprint login stays disabled (you turned it off)."
-    elif pam_module_present; then
-        cmd_enable || echo "fprint-extra: 'enable' failed; run: sudo fprint-extra enable"
+    elif [[ -n "$scope" ]]; then
+        if ! pam_module_present; then
+            echo "fprint-extra: pam_fprintd.so is missing; install your distribution's fprintd PAM package, then run:"
+            echo "    sudo fprint-extra enable"
+        elif [[ "$scope" == lockscreen-only ]]; then
+            cmd_enable --lockscreen-only || echo "fprint-extra: 'enable' failed; run: sudo fprint-extra enable --lockscreen-only"
+        else
+            cmd_enable || echo "fprint-extra: 'enable' failed; run: sudo fprint-extra enable"
+        fi
     else
-        echo "fprint-extra: install your distribution's fprintd PAM package, then run:"
-        echo "    sudo fprint-extra enable"
+        echo "fprint-extra: driver installed. Fingerprint login is OFF until you turn it on:"
+        echo "    sudo fprint-extra enable                    # sudo, polkit, login screen, lock screen"
+        echo "    sudo fprint-extra enable --lockscreen-only  # lock screen only; password for the rest"
+        echo "A fingerprint for sudo/polkit means a finger alone gets root; read 'Security model' in"
+        echo "/usr/share/doc/fprint-extra/README.md before choosing."
     fi
     echo
     echo "Enroll a finger: System Settings -> Users -> Fingerprint, or: fprintd-enroll \$USER"
@@ -338,6 +598,9 @@ $NAME $VERSION - fingerprint login for Kensington VeriMark readers (047d:8227, 0
 Usage:
   $NAME status          show reader, driver and login configuration
   sudo $NAME enable     fingerprint for sudo, polkit prompts and the login screen
+  sudo $NAME enable --lockscreen-only
+                        fingerprint only for the KDE lock screen / GNOME (GDM);
+                        sudo, polkit and the login screen ask for the password
   sudo $NAME disable    password-only login again (driver stays installed)
   $NAME --version
 
@@ -346,7 +609,7 @@ EOF
 }
 
 case "${1:-}" in
-    enable)       cmd_enable ;;
+    enable)       shift; cmd_enable "$@" ;;
     disable)      need_root disable; cmd_disable; mkdir -p "$STATE_DIR"; touch "$USER_DISABLED" ;;
     status|"")    cmd_status ;;
     _postinstall) need_root; cmd_postinstall ;;
